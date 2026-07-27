@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "Please cite the accompanying manuscript."
+title: "MechAtlas: Mechanism-Persistent Evidence for Lag-Specific Causal Discovery"
+type: software
+version: 1.0.0
+authors:
+  - name: MechAtlas Contributors
+license: MIT
+keywords:
+  - causal discovery
+  - time series
+  - lag-specific graphs
