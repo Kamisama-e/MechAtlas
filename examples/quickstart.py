@@ -16,7 +16,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data", type=Path, required=True, help="[time, variables] .npy")
     parser.add_argument("--atlas", type=Path, required=True, help="serialized atlas .npz")
     parser.add_argument("--output", type=Path, required=True, help="result JSON")
-    parser.add_argument("--max-lag", type=int, default=2)
+    parser.add_argument("--max-lag", type=int, default=3)
     parser.add_argument("--seed", type=int, default=9173)
     return parser
 
