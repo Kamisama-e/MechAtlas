@@ -3,52 +3,26 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Iterable
 
 import numpy as np
 from scipy.special import ndtri
 
 
 MIN_NUISANCE_OBSERVATIONS = 16
-
-
-def normalize_profile(profile: Iterable[float]) -> np.ndarray:
-    values = np.asarray(list(profile), dtype=float)
-    if values.shape != (3,):
-        raise ValueError("semantic profile must contain three values")
-    if not np.isfinite(values).all() or np.any(values < 0.0):
-        raise ValueError("semantic profile must be finite and nonnegative")
-    total = float(values.sum())
-    if total <= 0.0:
-        raise ValueError("semantic profile must have positive mass")
-    return values / total
-
-
-def compile_kernel_weights(
-    profile: Iterable[float], *, rho_k: float, universal_floor: float
-) -> np.ndarray:
-    if not 0.0 <= rho_k < 1.0:
-        raise ValueError("rho_k must lie in [0, 1)")
-    if not 0.0 < universal_floor < 1.0:
-        raise ValueError("universal_floor must lie in (0, 1)")
-    profile_array = normalize_profile(profile)
-    mixed = (1.0 - rho_k) * np.full(3, 1.0 / 3.0) + rho_k * profile_array
-    weights = (1.0 - universal_floor) * mixed
-    weights[2] += universal_floor
-    return weights
+UNIFORM_GROUP_WEIGHTS: tuple[float, float, float] = (
+    (1.0 - 0.06) / 3.0,
+    (1.0 - 0.06) / 3.0,
+    (1.0 - 0.06) / 3.0 + 0.06,
+)
 
 
 @dataclass
 class NativeFeatureMap:
     n_rff: int
     shape_quantiles: tuple[float, ...]
-    rho_k: float
-    universal_floor: float
     seed: int
-    polynomial_degrees: tuple[int, ...] = ()
-    harmonic_frequencies: tuple[float, ...] = ()
 
-    def fit(self, z: np.ndarray, profile: Iterable[float]) -> "NativeFeatureMap":
+    def fit(self, z: np.ndarray) -> "NativeFeatureMap":
         train = np.asarray(z, dtype=float).reshape(-1)
         if train.size < MIN_NUISANCE_OBSERVATIONS:
             raise ValueError(
@@ -60,10 +34,7 @@ class NativeFeatureMap:
         if self.n_rff < 1:
             raise ValueError("n_rff must be positive")
 
-        self.profile_ = normalize_profile(profile)
-        self.weights_ = compile_kernel_weights(
-            self.profile_, rho_k=self.rho_k, universal_floor=self.universal_floor
-        )
+        self.weights_ = np.asarray(UNIFORM_GROUP_WEIGHTS, dtype=float)
         self.z_mean_ = float(train.mean())
         self.z_scale_ = float(train.std(ddof=0))
         if self.z_scale_ < 1e-8:
@@ -92,10 +63,7 @@ class NativeFeatureMap:
 
     @property
     def group_sizes(self) -> tuple[int, int, int]:
-        explicit_size = len(self.polynomial_degrees) + 2 * len(
-            self.harmonic_frequencies
-        )
-        return 2, len(self.shape_quantiles) + 1 + explicit_size, self.n_rff
+        return 2, len(self.shape_quantiles) + 1, self.n_rff
 
     def _rank_gaussian(self, standardized: np.ndarray) -> np.ndarray:
         positions = np.searchsorted(self.sorted_z_, standardized, side="right")
@@ -113,14 +81,6 @@ class NativeFeatureMap:
         shape_columns.extend(
             np.maximum(standardized - knot, 0.0) for knot in self.knots_
         )
-        clipped = np.clip(standardized, -4.0, 4.0)
-        shape_columns.extend(
-            clipped**degree for degree in self.polynomial_degrees
-        )
-        for frequency in self.harmonic_frequencies:
-            shape_columns.extend(
-                [np.sin(frequency * clipped), np.cos(frequency * clipped)]
-            )
         shape = np.column_stack(shape_columns)
         generic = np.sqrt(2.0 / self.n_rff) * np.cos(
             standardized[:, None] * self.omega_[None, :] + self.phase_[None, :]
@@ -142,12 +102,11 @@ class NativeFeatureMap:
         )
         return standardized * scales[None, :]
 
-    def fit_transform(self, z: np.ndarray, profile: Iterable[float]) -> np.ndarray:
-        return self.fit(z, profile).transform(z)
+    def fit_transform(self, z: np.ndarray) -> np.ndarray:
+        return self.fit(z).transform(z)
 
     def metadata(self) -> dict[str, object]:
         return {
-            "profile": self.profile_.tolist(),
             "weights": self.weights_.tolist(),
             "z_mean": self.z_mean_,
             "z_scale": self.z_scale_,
@@ -155,8 +114,6 @@ class NativeFeatureMap:
             "rff_bandwidth": self.rff_bandwidth_,
             "omega": self.omega_.tolist(),
             "phase": self.phase_.tolist(),
-            "polynomial_degrees": list(self.polynomial_degrees),
-            "harmonic_frequencies": list(self.harmonic_frequencies),
             "feature_mean": self.feature_mean_.tolist(),
             "feature_scale": self.feature_scale_.tolist(),
             "group_sizes": list(self.group_sizes),

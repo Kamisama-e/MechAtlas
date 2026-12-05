@@ -18,10 +18,9 @@ PADDING_STANDARD_DEVIATION: Final = 0.01
 
 
 class EncoderNormalization(str, Enum):
-    """Frozen input policies; the global policy is a diagnostic control only."""
+    """Frozen per-variable input normalization policy."""
 
     PAPER_PER_VARIABLE = "paper_per_variable"
-    GLOBAL_MINMAX_CONTROL = "global_minmax_control"
 
 
 @dataclass(frozen=True)
@@ -99,13 +98,9 @@ def normalize_observed_prefix(
     """Truncate first, then normalize only the unpadded observed prefix."""
 
     observed = _validate_observed(values)[:MAX_SEQUENCE_LENGTH]
-    policy = EncoderNormalization(normalization)
-    if policy is EncoderNormalization.PAPER_PER_VARIABLE:
-        minimum = observed.amin(dim=0, keepdim=True)
-        maximum = observed.amax(dim=0, keepdim=True)
-    else:
-        minimum = observed.amin().reshape(1, 1)
-        maximum = observed.amax().reshape(1, 1)
+    _ = EncoderNormalization(normalization)
+    minimum = observed.amin(dim=0, keepdim=True)
+    maximum = observed.amax(dim=0, keepdim=True)
     return (observed - minimum) / (maximum - minimum + MINMAX_EPSILON)
 
 

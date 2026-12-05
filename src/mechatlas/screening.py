@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-from typing import Callable, Mapping, Sequence
+from typing import Callable
 
 import numpy as np
 from sklearn.linear_model import Ridge
 
+from .sparse import (
+    SparseCandidateEstimator,
+    SparseConfig,
+    StabilityConfig,
+    StabilityScreen,
+    _digest,
+)
 from .splits import lagged_history
 from .statistics import benjamini_hochberg, benjamini_yekutieli
 from .types import Edge, GraphDiscoveryResult
-
-from .sparse import (
-    SparseConfig,
-    SparseCandidateEstimator,
-    StabilityScreen,
-    StabilityConfig,
-    _digest,
-)
 
 
 @dataclass(frozen=True)
@@ -74,27 +73,24 @@ class MixingConfig:
 
 @dataclass(frozen=True)
 class ConfirmationConfig:
-    """Confirm screened edges with the held-out representation evidence."""
+    """Confirm screened edges with held-out representation evidence."""
 
     mixing: MixingConfig
-    alpha: float = 0.15
     dense_exempt_min_stable_blocks: int = 3
-    dense_exempt_max_lag: int | None = None
-    correction: str = "fixed"
+    dense_exempt_max_lag: int | None = 1
+    correction: str = "by"
     correction_q: float = 0.10
 
     def validate(self) -> None:
         self.mixing.validate()
-        if not 0.0 < self.alpha < 1.0:
-            raise ValueError("alpha must be between zero and one")
         if not 1 <= self.dense_exempt_min_stable_blocks <= 3:
             raise ValueError(
                 "dense_exempt_min_stable_blocks must be between 1 and 3"
             )
         if self.dense_exempt_max_lag is not None and self.dense_exempt_max_lag < 1:
             raise ValueError("dense_exempt_max_lag must be positive or null")
-        if self.correction not in {"fixed", "bh", "by"}:
-            raise ValueError("correction must be fixed, bh, or by")
+        if self.correction not in {"bh", "by"}:
+            raise ValueError("correction must be bh or by")
         if not 0.0 < self.correction_q < 1.0:
             raise ValueError("correction_q must be between zero and one")
 
@@ -123,11 +119,7 @@ def contemporaneous_residual_dependence(
     max_lag: int,
     ridge_alpha: float = 3.0,
 ) -> float:
-    """Estimate residual same-time dependence after lag-history adjustment.
-
-    This index is used only to calibrate how much block stability is required;
-    it never supplies an edge, direction, lag, or graph initialization.
-    """
+    """Estimate residual same-time dependence after lag-history adjustment."""
     values = _standardize_columns(np.asarray(data, dtype=float))
     current, history = lagged_history(values, max_lag)
     design = _standardize_columns(history.reshape(history.shape[0], -1))
@@ -199,7 +191,7 @@ def independently_circular_shift(
 
 
 class GlobalScreen:
-    """Apply a graph-level randomization gate before emitting stable direct evidence edges."""
+    """Apply a graph-level randomization gate before emitting stable edges."""
 
     def __init__(
         self,
@@ -212,15 +204,11 @@ class GlobalScreen:
         self.config = config
         self.sparse_factory = sparse_factory
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         stable_result = StabilityScreen(
             self.config.stable,
             sparse_factory=self.sparse_factory,
-        ).discover(data, profiles)
+        ).discover(data)
         values = np.asarray(data, dtype=float)
         max_lag = self.config.stable.sparse.base.max_lag
         observed = global_lag_dependence_statistic(values, max_lag=max_lag)
@@ -297,7 +285,7 @@ class GlobalScreen:
 
 
 class MixingScreen:
-    """Use a data-only mixing index to calibrate direct evidence stability requirements."""
+    """Use a data-only mixing index to calibrate block stability thresholds."""
 
     def __init__(
         self,
@@ -310,11 +298,7 @@ class MixingScreen:
         self.config = config
         self.sparse_factory = sparse_factory
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         dense_stable = replace(
             self.config.screen.stable,
             min_stable_blocks=self.config.dense_min_stable_blocks,
@@ -324,7 +308,7 @@ class MixingScreen:
         screened_result = GlobalScreen(
             dense_screen,
             sparse_factory=self.sparse_factory,
-        ).discover(data, profiles)
+        ).discover(data)
         mixing_index = contemporaneous_residual_dependence(
             data,
             max_lag=self.config.screen.stable.sparse.base.max_lag,
@@ -346,9 +330,9 @@ class MixingScreen:
                 iter(screened_result.edge_results.values()),
                 None,
             )
-            and next(iter(screened_result.edge_results.values())).nuisance_diagnostics.get(
-                "mechatlas_global_screen_passed", 0.0
-            )
+            and next(
+                iter(screened_result.edge_results.values())
+            ).nuisance_diagnostics.get("mechatlas_global_screen_passed", 0.0)
             > 0.5
         )
         selected: set[Edge] = set()
@@ -412,14 +396,7 @@ class MixingScreen:
 
 
 class ConfirmationStage:
-    """Apply held-out conditional confirmation after stable graph screening.
-
-    In sparse-residual regimes every screened edge must reproduce its learned
-    evidence direction on the untouched confirmation block. Under stronger
-    contemporaneous residual mixing, unanimous 3/3 support is retained and
-    only weaker screened edges require the additional confirmation. The rule
-    uses no graph truth and never imports an edge from another estimator.
-    """
+    """Apply held-out conditional confirmation after stable graph screening."""
 
     def __init__(
         self,
@@ -432,15 +409,11 @@ class ConfirmationStage:
         self.config = config
         self.sparse_factory = sparse_factory
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         screened_result = MixingScreen(
             self.config.mixing,
             sparse_factory=self.sparse_factory,
-        ).discover(data, profiles)
+        ).discover(data)
         screened = set(screened_result.bh_predicted_edges)
         screened_ordered = sorted(screened)
         screened_p_values = np.asarray(
@@ -452,11 +425,7 @@ class ConfirmationStage:
             ],
             dtype=float,
         )
-        if self.config.correction == "fixed":
-            correction_rejected = screened_p_values <= self.config.alpha
-            correction_cutoff = self.config.alpha
-            correction_k = int(np.count_nonzero(correction_rejected))
-        elif self.config.correction == "bh":
+        if self.config.correction == "bh":
             correction_rejected, correction_cutoff, correction_k = (
                 benjamini_hochberg(
                     screened_p_values, self.config.correction_q
@@ -502,7 +471,6 @@ class ConfirmationStage:
             diagnostics.update(
                 {
                     "mechatlas_confirmation_screened": float(edge in screened),
-                    "mechatlas_confirmation_alpha": self.config.alpha,
                     "mechatlas_confirmation_correction": self.config.correction,
                     "mechatlas_confirmation_correction_q": self.config.correction_q,
                     "mechatlas_confirmation_correction_cutoff": correction_cutoff,

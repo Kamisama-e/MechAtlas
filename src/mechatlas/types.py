@@ -18,7 +18,6 @@ def edge_from_key(value: str) -> Edge:
 @dataclass(frozen=True)
 class EdgeTestResult:
     edge: Edge
-    profile: Tuple[float, float, float]
     compiled_weights: Tuple[float, float, float]
     score_mean: float
     long_run_variance: float
@@ -40,7 +39,6 @@ class EdgeTestResult:
     def to_dict(self, *, include_raw: bool = False) -> Dict[str, object]:
         result = asdict(self)
         result["edge"] = list(self.edge)
-        result["profile"] = list(self.profile)
         result["compiled_weights"] = list(self.compiled_weights)
         if not include_raw:
             result.pop("evidence_coefficients")

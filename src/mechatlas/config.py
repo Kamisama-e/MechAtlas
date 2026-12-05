@@ -1,7 +1,8 @@
-"""Compact configuration builder for the complete MechAtlas pipeline."""
+"""Unified configuration builder for the complete MechAtlas pipeline."""
 
 from __future__ import annotations
 
+from .base import BaseConfig
 from .screening import (
     ConfirmationConfig,
     GlobalScreenConfig,
@@ -9,16 +10,15 @@ from .screening import (
 )
 from .shield import MechAtlasConfig
 from .sparse import SparseConfig, StabilityConfig
-from .base import BaseConfig
 
 
 def default_config(
     *,
-    max_lag: int = 2,
+    max_lag: int = 3,
     seed: int = 9173,
     q: float = 0.10,
 ) -> MechAtlasConfig:
-    """Build the dependency-complete default discovery configuration."""
+    """Build the unified dataset-invariant discovery configuration."""
 
     base = BaseConfig(max_lag=max_lag, q=q, rff_seed=seed)
     sparse = SparseConfig(base=base)

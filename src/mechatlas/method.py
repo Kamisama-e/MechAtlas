@@ -2,18 +2,17 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, replace
-from typing import Mapping, Sequence
 
 import numpy as np
 
 from .atlas import (
-    AugmentedFeatureMap,
     AtlasFeatureMap,
+    AugmentedFeatureMap,
     ResponseAtlas,
 )
 from .shield import MechAtlasConfig, NativeDiscoveryView
-from .sparse import SparseConfig, SparseCandidateEstimator
-from .types import Edge, GraphDiscoveryResult
+from .sparse import SparseCandidateEstimator, SparseConfig
+from .types import GraphDiscoveryResult
 
 
 class AtlasCandidateEstimator(SparseCandidateEstimator):
@@ -29,7 +28,6 @@ class AtlasCandidateEstimator(SparseCandidateEstimator):
         history: np.ndarray,
         source: int,
         lag: int,
-        profile: np.ndarray,
         edge_seed: int,
         nuisance: np.ndarray,
     ) -> tuple[object, np.ndarray]:
@@ -37,7 +35,6 @@ class AtlasCandidateEstimator(SparseCandidateEstimator):
             history=history,
             source=source,
             lag=lag,
-            profile=profile,
             edge_seed=edge_seed,
             nuisance=nuisance,
         )
@@ -76,18 +73,14 @@ class AtlasDiscoveryView:
         self.config = config
         self.atlas = atlas
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         estimator = NativeDiscoveryView(
             self.config,
             sparse_factory=lambda sparse: (
                 AtlasCandidateEstimator(sparse, self.atlas)
             ),
         )
-        return estimator.discover(data, profiles)
+        return estimator.discover(data)
 
     def metadata(self) -> dict[str, object]:
         return {
@@ -114,13 +107,9 @@ class MechAtlas:
             digest.update(repr(value).encode("utf-8"))
         return digest.hexdigest()
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
-        native_result = self.native_view.discover(data, profiles)
-        augmented_result = self.augmented_view.discover(data, profiles)
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
+        native_result = self.native_view.discover(data)
+        augmented_result = self.augmented_view.discover(data)
         if set(native_result.edge_results) != set(augmented_result.edge_results):
             raise ValueError("native and augmented candidate universes differ")
         ordered = sorted(native_result.edge_results)

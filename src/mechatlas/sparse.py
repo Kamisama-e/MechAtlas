@@ -3,18 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Sequence
 
 import numpy as np
-from scipy import signal
 from sklearn.linear_model import Ridge
 
 from .base import BaseConfig, fit_scaler
-from .features import (
-    MIN_NUISANCE_OBSERVATIONS,
-    NativeFeatureMap,
-    normalize_profile,
-)
+from .features import MIN_NUISANCE_OBSERVATIONS, NativeFeatureMap
 from .splits import (
     TemporalSplit,
     candidate_design,
@@ -33,23 +28,11 @@ from .types import Edge, EdgeTestResult, GraphDiscoveryResult, edge_key
 @dataclass(frozen=True)
 class SparseConfig:
     base: BaseConfig
-    group_alpha: float = 0.02
-    source_group_alpha: float = 0.0
-    within_group_l1_alpha: float = 0.0
+    group_alpha: float = 0.04
+    source_group_alpha: float = 0.02
+    within_group_l1_alpha: float = 0.006
     max_iter: int = 400
     tolerance: float = 1e-6
-    post_ridge_alpha: float | None = None
-    unpenalized_self_nuisance: bool = False
-    time_nuisance_mode: str = "none"
-    time_nuisance_max_period: int = 64
-    time_nuisance_harmonics: int = 2
-    time_nuisance_min_concentration: float = 0.20
-    time_nuisance_ridge_alpha: float = 3.0
-    adaptive_group_weights: bool = False
-    adaptive_weight_ridge_alpha: float = 3.0
-    adaptive_weight_power: float = 0.5
-    adaptive_weight_floor: float = 0.5
-    adaptive_weight_cap: float = 2.0
 
     def validate(self) -> None:
         self.base.validate()
@@ -63,48 +46,6 @@ class SparseConfig:
             raise ValueError("max_iter must be at least 10")
         if self.tolerance <= 0.0:
             raise ValueError("tolerance must be positive")
-        if self.post_ridge_alpha is not None and self.post_ridge_alpha < 0.0:
-            raise ValueError("post_ridge_alpha must be nonnegative or null")
-        if self.unpenalized_self_nuisance and not self.base.exclude_self:
-            raise ValueError(
-                "unpenalized_self_nuisance requires exclude_self=True"
-            )
-        if self.time_nuisance_mode not in {"none", "adaptive_fourier"}:
-            raise ValueError("time_nuisance_mode must be none or adaptive_fourier")
-        if self.time_nuisance_max_period < 8:
-            raise ValueError("time_nuisance_max_period must be at least 8")
-        if self.time_nuisance_harmonics < 1:
-            raise ValueError("time_nuisance_harmonics must be positive")
-        if not 0.0 <= self.time_nuisance_min_concentration <= 1.0:
-            raise ValueError("time_nuisance_min_concentration must lie in [0, 1]")
-        if self.time_nuisance_ridge_alpha < 0.0:
-            raise ValueError("time_nuisance_ridge_alpha must be nonnegative")
-        if self.adaptive_weight_ridge_alpha < 0.0:
-            raise ValueError("adaptive_weight_ridge_alpha must be nonnegative")
-        if self.adaptive_weight_power <= 0.0:
-            raise ValueError("adaptive_weight_power must be positive")
-        if self.adaptive_weight_floor <= 0.0:
-            raise ValueError("adaptive_weight_floor must be positive")
-        if self.adaptive_weight_cap < self.adaptive_weight_floor:
-            raise ValueError("adaptive_weight_cap must be at least adaptive_weight_floor")
-        if (
-            self.time_nuisance_mode != "none"
-            and self.unpenalized_self_nuisance
-        ):
-            raise ValueError(
-                "time nuisance and unpenalized self nuisance cannot be combined"
-            )
-
-
-@dataclass(frozen=True)
-class GroupScoreConfig:
-    sparse: SparseConfig
-    selection_threshold: float = 1e-7
-
-    def validate(self) -> None:
-        self.sparse.validate()
-        if self.selection_threshold < 0.0:
-            raise ValueError("selection_threshold must be nonnegative")
 
 
 @dataclass(frozen=True)
@@ -112,7 +53,7 @@ class StabilityConfig:
     sparse: SparseConfig
     min_stable_blocks: int = 2
     selection_threshold: float = 1e-7
-    min_normalized_norm: float = 0.0
+    min_normalized_norm: float = 0.5
 
     def validate(self) -> None:
         self.sparse.validate()
@@ -151,8 +92,6 @@ def fit_group_lasso(
     *,
     alpha: float,
     source_group_sizes: Sequence[int] | None = None,
-    group_penalty_weights: Sequence[float] | None = None,
-    source_group_penalty_weights: Sequence[float] | None = None,
     source_group_alpha: float = 0.0,
     within_group_l1_alpha: float = 0.0,
     max_iter: int,
@@ -176,20 +115,7 @@ def fit_group_lasso(
         raise ValueError("source_group_sizes are required for a source penalty")
     if source_slices and sum(source_group_sizes or ()) != x.shape[1]:
         raise ValueError("source_group_sizes do not cover the design")
-    group_weights = np.ones(len(slices), dtype=float)
-    if group_penalty_weights is not None:
-        group_weights = np.asarray(group_penalty_weights, dtype=float)
-        if group_weights.shape != (len(slices),):
-            raise ValueError("group_penalty_weights do not match groups")
-    source_weights = np.ones(len(source_slices), dtype=float)
-    if source_group_penalty_weights is not None:
-        source_weights = np.asarray(source_group_penalty_weights, dtype=float)
-        if source_weights.shape != (len(source_slices),):
-            raise ValueError("source_group_penalty_weights do not match source groups")
-    if not np.isfinite(group_weights).all() or np.any(group_weights <= 0.0):
-        raise ValueError("group_penalty_weights must be finite and positive")
-    if not np.isfinite(source_weights).all() or np.any(source_weights <= 0.0):
-        raise ValueError("source_group_penalty_weights must be finite and positive")
+
     step = 1.0 / _lipschitz(x)
     coefficients = np.zeros(x.shape[1], dtype=float)
     momentum = coefficients.copy()
@@ -204,21 +130,17 @@ def fit_group_lasso(
             0.0,
         )
         updated = sparse_proposal.copy()
-        for group_slice, group_weight in zip(slices, group_weights):
+        for group_slice in slices:
             group = sparse_proposal[group_slice]
             norm = float(np.linalg.norm(group))
-            shrinkage = max(
-                0.0,
-                1.0 - step * alpha * group_weight / max(norm, 1e-15),
-            )
+            shrinkage = max(0.0, 1.0 - step * alpha / max(norm, 1e-15))
             updated[group_slice] = shrinkage * group
-        for source_slice, source_weight in zip(source_slices, source_weights):
+        for source_slice in source_slices:
             source_group = updated[source_slice]
             norm = float(np.linalg.norm(source_group))
             shrinkage = max(
                 0.0,
-                1.0
-                - step * source_group_alpha * source_weight / max(norm, 1e-15),
+                1.0 - step * source_group_alpha / max(norm, 1e-15),
             )
             updated[source_slice] = shrinkage * source_group
         delta = float(np.linalg.norm(updated - coefficients))
@@ -236,13 +158,17 @@ def fit_group_lasso(
         acceleration = next_acceleration
 
     residual = y - x @ coefficients
-    objective = 0.5 * float(np.mean(residual**2)) + alpha * sum(
-        float(weight) * float(np.linalg.norm(coefficients[group_slice]))
-        for group_slice, weight in zip(slices, group_weights)
-    ) + source_group_alpha * sum(
-        float(weight) * float(np.linalg.norm(coefficients[source_slice]))
-        for source_slice, weight in zip(source_slices, source_weights)
-    ) + within_group_l1_alpha * float(np.sum(np.abs(coefficients)))
+    objective = (
+        0.5 * float(np.mean(residual**2))
+        + alpha
+        * sum(float(np.linalg.norm(coefficients[group_slice])) for group_slice in slices)
+        + source_group_alpha
+        * sum(
+            float(np.linalg.norm(coefficients[source_slice]))
+            for source_slice in source_slices
+        )
+        + within_group_l1_alpha * float(np.sum(np.abs(coefficients)))
+    )
     return coefficients, {
         "group_objective": objective,
         "group_penalty_alpha": float(alpha),
@@ -258,30 +184,7 @@ def fit_group_lasso(
         "group_iterations": float(iterations_used),
         "group_converged": float(converged),
         "group_lipschitz": 1.0 / step,
-        "group_penalty_weight_min": float(group_weights.min(initial=1.0)),
-        "group_penalty_weight_max": float(group_weights.max(initial=1.0)),
-        "source_penalty_weight_min": float(source_weights.min(initial=1.0)),
-        "source_penalty_weight_max": float(source_weights.max(initial=1.0)),
     }
-
-
-def adaptive_inverse_norm_weights(
-    coefficients: np.ndarray,
-    group_sizes: Sequence[int],
-    *,
-    power: float,
-    floor: float,
-    cap: float,
-) -> np.ndarray:
-    slices = _group_slices(group_sizes)
-    norms = np.asarray(
-        [float(np.linalg.norm(coefficients[group_slice])) for group_slice in slices],
-        dtype=float,
-    )
-    positive = norms[norms > 1e-10]
-    reference = float(np.median(positive)) if positive.size else 1.0
-    weights = (reference / np.maximum(norms, 1e-10)) ** power
-    return np.clip(weights, floor, cap)
 
 
 def stable_group_scores(
@@ -319,7 +222,7 @@ def stability_safe_config(
     *,
     n_rows: int,
 ) -> tuple[SparseConfig, TemporalSplit, bool]:
-    """Reserve two fit-capable blocks without consuming confirmation truth."""
+    """Reserve fit-capable blocks without consuming confirmation truth."""
     base = config.base
     split = chronological_three_block_split(
         n_rows,
@@ -377,59 +280,6 @@ def _digest(*values: object) -> str:
     return digest.hexdigest()
 
 
-def adaptive_time_nuisance_basis(
-    outcome: np.ndarray,
-    fit_indices: np.ndarray,
-    *,
-    max_period: int,
-    harmonics: int,
-    min_concentration: float,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Build a target-specific trend/Fourier nuisance without graph inputs."""
-    values = np.asarray(outcome, dtype=float).reshape(-1)
-    fit = np.asarray(fit_indices, dtype=int)
-    train = signal.detrend(values[fit], type="linear")
-    frequencies, power = signal.periodogram(train)
-    effective_max_period = min(max_period, max(8, train.size // 4))
-    valid = (frequencies >= 1.0 / effective_max_period) & (
-        frequencies <= 1.0 / 4.0
-    )
-    period = 0.0
-    concentration = 0.0
-    if np.any(valid):
-        valid_indices = np.flatnonzero(valid)
-        valid_power = np.asarray(power[valid], dtype=float)
-        total_power = float(np.sum(valid_power))
-        if total_power > 1e-15:
-            local_peak = int(np.argmax(valid_power))
-            peak_index = int(valid_indices[local_peak])
-            concentration = float(valid_power[local_peak] / total_power)
-            peak_frequency = float(frequencies[peak_index])
-            if concentration >= min_concentration and peak_frequency > 0.0:
-                period = float(1.0 / peak_frequency)
-
-    time = np.arange(values.size, dtype=float)
-    centered_time = (time - float(np.mean(time[fit]))) / max(
-        float(np.std(time[fit], ddof=0)), 1.0
-    )
-    columns = [centered_time, centered_time**2]
-    if period > 0.0:
-        for harmonic in range(1, harmonics + 1):
-            angle = 2.0 * np.pi * harmonic * time / period
-            columns.extend([np.sin(angle), np.cos(angle)])
-    design = np.column_stack(columns)
-    mean = np.mean(design[fit], axis=0)
-    scale = np.std(design[fit], axis=0, ddof=0)
-    scale[scale < 1e-8] = 1.0
-    standardized = (design - mean) / scale
-    return standardized, {
-        "time_nuisance_active": float(period > 0.0),
-        "time_nuisance_period": period,
-        "time_nuisance_concentration": concentration,
-        "time_nuisance_features": float(standardized.shape[1]),
-    }
-
-
 class SparseCandidateEstimator:
     def __init__(self, config: SparseConfig):
         config.validate()
@@ -441,32 +291,15 @@ class SparseCandidateEstimator:
         history: np.ndarray,
         source: int,
         lag: int,
-        profile: np.ndarray,
         edge_seed: int,
         nuisance: np.ndarray,
     ) -> tuple[object, np.ndarray]:
         feature_map = NativeFeatureMap(
             n_rff=self.config.base.n_rff,
             shape_quantiles=self.config.base.shape_quantiles,
-            rho_k=self.config.base.rho_k,
-            universal_floor=self.config.base.universal_floor,
             seed=int(edge_seed),
-            polynomial_degrees=self.config.base.polynomial_degrees,
-            harmonic_frequencies=self.config.base.harmonic_frequencies,
-        ).fit(history[nuisance, source, lag - 1], profile)
+        ).fit(history[nuisance, source, lag - 1])
         return feature_map, feature_map.transform(history[:, source, lag - 1])
-
-    def _profile_for(
-        self,
-        profiles: Mapping[Edge | str, Sequence[float]],
-        edge: Edge,
-    ) -> np.ndarray:
-        if edge in profiles:
-            return normalize_profile(profiles[edge])
-        key = edge_key(edge)
-        if key in profiles:
-            return normalize_profile(profiles[key])
-        return np.full(3, 1.0 / 3.0)
 
     def _target_fit(
         self,
@@ -474,7 +307,6 @@ class SparseCandidateEstimator:
         current: np.ndarray,
         history: np.ndarray,
         target: int,
-        profiles: Mapping[Edge | str, Sequence[float]],
         nuisance: np.ndarray,
     ) -> dict[str, object]:
         y = current[:, target]
@@ -491,7 +323,6 @@ class SparseCandidateEstimator:
         for source in range(n_variables):
             for lag in range(1, self.config.base.max_lag + 1):
                 edge = (source, target, lag)
-                profile = self._profile_for(profiles, edge)
                 edge_seed = (
                     self.config.base.rff_seed
                     + source * 1_000_003
@@ -502,7 +333,6 @@ class SparseCandidateEstimator:
                     history=history,
                     source=source,
                     lag=lag,
-                    profile=profile,
                     edge_seed=int(edge_seed),
                     nuisance=nuisance,
                 )
@@ -510,83 +340,22 @@ class SparseCandidateEstimator:
                 feature_maps[edge] = feature_map
                 features[edge] = feature_values
 
-        self_edges = (
-            [edge for edge in group_edges if edge[0] == target]
-            if self.config.unpenalized_self_nuisance
-            else []
-        )
-        penalized_edges = [edge for edge in group_edges if edge not in self_edges]
-        group_sizes = [features[edge].shape[1] for edge in penalized_edges]
+        group_sizes = [features[edge].shape[1] for edge in group_edges]
         source_group_sizes = [
             sum(
                 features[edge].shape[1]
-                for edge in penalized_edges
+                for edge in group_edges
                 if edge[0] == source
             )
-            for source in dict.fromkeys(edge[0] for edge in penalized_edges)
+            for source in dict.fromkeys(edge[0] for edge in group_edges)
         ]
-        design = np.column_stack([features[edge] for edge in penalized_edges])
-        fit_design = design
-        fit_outcome = y_scaled
-        time_design: np.ndarray | None = None
-        time_diagnostics: dict[str, float] = {}
-        if self.config.time_nuisance_mode == "adaptive_fourier":
-            time_design, time_diagnostics = adaptive_time_nuisance_basis(
-                y_scaled,
-                nuisance,
-                max_period=self.config.time_nuisance_max_period,
-                harmonics=self.config.time_nuisance_harmonics,
-                min_concentration=self.config.time_nuisance_min_concentration,
-            )
-            outcome_nuisance = Ridge(
-                alpha=self.config.time_nuisance_ridge_alpha
-            ).fit(time_design[nuisance], y_scaled[nuisance])
-            design_nuisance = Ridge(
-                alpha=self.config.time_nuisance_ridge_alpha
-            ).fit(time_design[nuisance], design[nuisance])
-            fit_outcome = y_scaled - outcome_nuisance.predict(time_design)
-            fit_design = design - design_nuisance.predict(time_design)
-        self_design: np.ndarray | None = None
-        if self_edges:
-            self_design = np.column_stack([features[edge] for edge in self_edges])
-            outcome_nuisance = Ridge(alpha=self.config.base.nuisance_alpha).fit(
-                self_design[nuisance], y_scaled[nuisance]
-            )
-            design_nuisance = Ridge(alpha=self.config.base.nuisance_alpha).fit(
-                self_design[nuisance], design[nuisance]
-            )
-            fit_outcome = y_scaled - outcome_nuisance.predict(self_design)
-            fit_design = design - design_nuisance.predict(self_design)
-        group_penalty_weights: np.ndarray | None = None
-        source_group_penalty_weights: np.ndarray | None = None
-        if self.config.adaptive_group_weights:
-            pilot = Ridge(
-                alpha=self.config.adaptive_weight_ridge_alpha,
-                fit_intercept=False,
-            ).fit(fit_design[nuisance], fit_outcome[nuisance])
-            pilot_coefficients = np.asarray(pilot.coef_, dtype=float).reshape(-1)
-            group_penalty_weights = adaptive_inverse_norm_weights(
-                pilot_coefficients,
-                group_sizes,
-                power=self.config.adaptive_weight_power,
-                floor=self.config.adaptive_weight_floor,
-                cap=self.config.adaptive_weight_cap,
-            )
-            source_group_penalty_weights = adaptive_inverse_norm_weights(
-                pilot_coefficients,
-                source_group_sizes,
-                power=self.config.adaptive_weight_power,
-                floor=self.config.adaptive_weight_floor,
-                cap=self.config.adaptive_weight_cap,
-            )
+        design = np.column_stack([features[edge] for edge in group_edges])
         coefficients, diagnostics = fit_group_lasso(
-            fit_design[nuisance],
-            fit_outcome[nuisance],
+            design[nuisance],
+            y_scaled[nuisance],
             group_sizes,
             alpha=self.config.group_alpha,
             source_group_sizes=source_group_sizes,
-            group_penalty_weights=group_penalty_weights,
-            source_group_penalty_weights=source_group_penalty_weights,
             source_group_alpha=self.config.source_group_alpha,
             within_group_l1_alpha=self.config.within_group_l1_alpha,
             max_iter=self.config.max_iter,
@@ -595,87 +364,18 @@ class SparseCandidateEstimator:
         slices = _group_slices(group_sizes)
         group_coefficients = {
             edge: coefficients[group_slice].copy()
-            for edge, group_slice in zip(penalized_edges, slices)
+            for edge, group_slice in zip(group_edges, slices)
         }
         selected = [
             edge
-            for edge in penalized_edges
+            for edge in group_edges
             if float(np.linalg.norm(group_coefficients[edge])) > 1e-7
         ]
-
-        if self.config.post_ridge_alpha is not None and selected:
-            residual_features = {
-                edge: fit_design[:, group_slice]
-                for edge, group_slice in zip(penalized_edges, slices)
-            }
-            selected_design = np.column_stack(
-                [residual_features[edge] for edge in selected]
-            )
-            refit = Ridge(
-                alpha=self.config.post_ridge_alpha,
-                fit_intercept=False,
-            ).fit(selected_design[nuisance], fit_outcome[nuisance])
-            offset = 0
-            group_coefficients = {
-                edge: np.zeros_like(group_coefficients[edge])
-                for edge in penalized_edges
-            }
-            refit_coefficients = np.asarray(refit.coef_, dtype=float).reshape(-1)
-            for edge in selected:
-                size = features[edge].shape[1]
-                group_coefficients[edge] = refit_coefficients[offset : offset + size]
-                offset += size
-
-        fitted_features = (
-            {
-                edge: fit_design[:, group_slice]
-                for edge, group_slice in zip(penalized_edges, slices)
-            }
-            if time_design is not None
-            else features
-        )
         contributions = {
-            edge: fitted_features[edge] @ group_coefficients[edge]
-            for edge in penalized_edges
+            edge: features[edge] @ group_coefficients[edge]
+            for edge in group_edges
         }
         full_prediction = np.sum(np.column_stack(list(contributions.values())), axis=1)
-        if time_design is not None:
-            time_refit = Ridge(alpha=self.config.time_nuisance_ridge_alpha).fit(
-                time_design[nuisance],
-                y_scaled[nuisance] - full_prediction[nuisance],
-            )
-            time_prediction = time_refit.predict(time_design)
-            full_prediction = full_prediction + time_prediction
-            diagnostics.update(time_diagnostics)
-            diagnostics["time_nuisance_train_mse"] = float(
-                np.mean(
-                    (
-                        y_scaled[nuisance]
-                        - full_prediction[nuisance]
-                    )
-                    ** 2
-                )
-            )
-        if self_design is not None:
-            self_refit = Ridge(alpha=self.config.base.nuisance_alpha).fit(
-                self_design[nuisance],
-                y_scaled[nuisance] - full_prediction[nuisance],
-            )
-            self_prediction = self_refit.predict(self_design)
-            full_prediction = full_prediction + self_prediction
-            diagnostics["self_nuisance_train_mse"] = float(
-                np.mean(
-                    (
-                        y_scaled[nuisance]
-                        - self_prediction[nuisance]
-                        - np.sum(
-                            np.column_stack(list(contributions.values())), axis=1
-                        )[nuisance]
-                    )
-                    ** 2
-                )
-            )
-            diagnostics["self_nuisance_features"] = float(self_design.shape[1])
         diagnostics["sparse_selected_groups"] = float(len(selected))
         diagnostics["sparse_train_mse"] = float(
             np.mean((y_scaled[nuisance] - full_prediction[nuisance]) ** 2)
@@ -683,7 +383,7 @@ class SparseCandidateEstimator:
         return {
             "y_scaled": y_scaled,
             "feature_maps": feature_maps,
-            "features": fitted_features,
+            "features": features,
             "group_coefficients": group_coefficients,
             "contributions": contributions,
             "full_prediction": full_prediction,
@@ -694,16 +394,12 @@ class SparseCandidateEstimator:
                 coefficients,
                 {
                     edge_key(edge): group_coefficients[edge]
-                    for edge in penalized_edges
+                    for edge in group_edges
                 },
             ),
         }
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         values = np.asarray(data, dtype=float)
         current, history = lagged_history(values, self.config.base.max_lag)
         split = chronological_three_block_split(
@@ -716,7 +412,6 @@ class SparseCandidateEstimator:
         nuisance = split.nuisance
         evidence = split.evidence
         confirmation = split.confirmation
-        profile_map = profiles or {}
         n_variables = values.shape[1]
 
         edge_results: dict[Edge, EdgeTestResult] = {}
@@ -725,7 +420,6 @@ class SparseCandidateEstimator:
                 current=current,
                 history=history,
                 target=target,
-                profiles=profile_map,
                 nuisance=nuisance,
             )
             y_scaled = target_fit["y_scaled"]
@@ -735,7 +429,6 @@ class SparseCandidateEstimator:
                     continue
                 for lag in range(1, self.config.base.max_lag + 1):
                     edge = (source, target, lag)
-                    profile = self._profile_for(profile_map, edge)
                     phi = target_fit["features"][edge]
                     contribution = target_fit["contributions"][edge]
                     residual_y = y_scaled - (full_prediction - contribution)
@@ -798,8 +491,6 @@ class SparseCandidateEstimator:
                     diagnostics["candidate_group_norm"] = float(
                         np.linalg.norm(target_fit["group_coefficients"][edge])
                     )
-                    # Preserve the held-out evidence evidence before stable-score
-                    # aggregation overwrites the public ranking fields.
                     diagnostics["mechatlas_evidence_score_mean"] = float(test.mean)
                     diagnostics["mechatlas_evidence_z_score"] = float(test.z_score)
                     diagnostics["mechatlas_evidence_p_one_sided"] = float(
@@ -814,7 +505,6 @@ class SparseCandidateEstimator:
                     evidence_digest = _digest(nuisance_digest, beta_raw)
                     edge_results[edge] = EdgeTestResult(
                         edge=edge,
-                        profile=tuple(float(value) for value in profile),
                         compiled_weights=tuple(
                             float(value)
                             for value in target_fit["feature_maps"][edge].weights_
@@ -871,62 +561,8 @@ class SparseCandidateEstimator:
         return asdict(self.config)
 
 
-class GroupScore:
-    """Use the sparse-group support as the direct graph estimate."""
-
-    def __init__(self, config: GroupScoreConfig):
-        config.validate()
-        self.config = config
-
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
-        evidence_result = SparseCandidateEstimator(self.config.sparse).discover(
-            data, profiles
-        )
-        edge_results: dict[Edge, EdgeTestResult] = {}
-        selected: set[Edge] = set()
-        for edge, result in evidence_result.edge_results.items():
-            score = float(result.nuisance_diagnostics["candidate_group_norm"])
-            if score > self.config.selection_threshold:
-                selected.add(edge)
-            diagnostics = dict(result.nuisance_diagnostics)
-            diagnostics["mechatlas_direct_group_score"] = score
-            edge_results[edge] = replace(
-                result,
-                score_mean=score,
-                z_score=score,
-                p_one_sided=float(1.0 / (1.0 + score)),
-                p_two_sided=float(1.0 / (1.0 + score)),
-                nuisance_diagnostics=diagnostics,
-                fit_digest=_digest(
-                    result.fit_digest,
-                    "direct_group_score",
-                    self.config.selection_threshold,
-                ),
-            )
-        return GraphDiscoveryResult(
-            predicted_edges=set(selected),
-            bh_predicted_edges=set(selected),
-            edge_results=edge_results,
-            by_cutoff=self.config.selection_threshold,
-            by_k=len(selected),
-            bh_cutoff=self.config.selection_threshold,
-            bh_k=len(selected),
-            q=self.config.sparse.base.q,
-            max_lag=self.config.sparse.base.max_lag,
-            n_variables=evidence_result.n_variables,
-            split_indices=evidence_result.split_indices,
-        )
-
-    def metadata(self) -> dict[str, object]:
-        return asdict(self.config)
-
-
 class StabilityScreen:
-    """Select lagged edges whose semantic groups recur across time blocks."""
+    """Select lagged edges whose feature groups recur across chronological blocks."""
 
     def __init__(
         self,
@@ -939,11 +575,7 @@ class StabilityScreen:
         self.config = config
         self.sparse_factory = sparse_factory
 
-    def discover(
-        self,
-        data: np.ndarray,
-        profiles: Mapping[Edge | str, Sequence[float]] | None = None,
-    ) -> GraphDiscoveryResult:
+    def discover(self, data: np.ndarray) -> GraphDiscoveryResult:
         values = np.asarray(data, dtype=float)
         current, history = lagged_history(values, self.config.sparse.base.max_lag)
         effective_sparse, split, short_fallback = stability_safe_config(
@@ -955,8 +587,7 @@ class StabilityScreen:
             if self.sparse_factory is not None
             else SparseCandidateEstimator(effective_sparse)
         )
-        evidence_result = sparse_evidence.discover(data, profiles)
-        profile_map = profiles or {}
+        evidence_result = sparse_evidence.discover(data)
         stability_blocks: list[tuple[str, np.ndarray]] = [
             ("nuisance", split.nuisance)
         ]
@@ -1002,7 +633,6 @@ class StabilityScreen:
                     current=current,
                     history=history,
                     target=target,
-                    profiles=profile_map,
                     nuisance=block,
                 )
                 block_norms.append(
@@ -1067,8 +697,6 @@ class StabilityScreen:
                             mean_normalized_norm[index]
                         ),
                         "mechatlas_stable_group_score": score,
-                        "mechatlas_stable_block_norm_0": float(norm_matrix[0, index]),
-                        "mechatlas_stable_block_norm_1": float(norm_matrix[1, index]),
                     }
                 )
                 for block_index in range(stability_block_count):
