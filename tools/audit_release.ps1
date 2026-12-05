@@ -19,14 +19,32 @@ $textPatterns = @(
     "(password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*[^\s]+"
 ) -join "|"
 
-$hits = & rg -l -i --hidden --no-ignore --text --glob "!.git/**" $textPatterns $resolved
-if ($LASTEXITCODE -notin 0, 1) {
-    throw "ripgrep failed during the release audit"
+$rgCmd = Get-Command rg -ErrorAction SilentlyContinue
+if ($null -ne $rgCmd) {
+    $hits = & rg -l -i --hidden --no-ignore --text --glob "!.git/**" $textPatterns $resolved
+    if ($LASTEXITCODE -notin 0, 1) {
+        throw "ripgrep failed during the release audit"
+    }
+    $relativeHits = @($hits | ForEach-Object {
+        $_.Substring($resolved.Length).TrimStart("\", "/").Replace("\", "/")
+    } | Where-Object { $_ -notin $excluded })
+} else {
+    $regex = [System.Text.RegularExpressions.Regex]::new(
+        $textPatterns,
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    $relativeHits = @(Get-ChildItem -LiteralPath $resolved -Recurse -File -Force |
+        ForEach-Object {
+            $rel = $_.FullName.Substring($resolved.Length).TrimStart("\", "/").Replace("\", "/")
+            if ($rel -like ".git/*" -or $rel -in $excluded) {
+                return
+            }
+            $content = [System.IO.File]::ReadAllText($_.FullName)
+            if ($regex.IsMatch($content)) {
+                $rel
+            }
+        })
 }
-
-$relativeHits = @($hits | ForEach-Object {
-    $_.Substring($resolved.Length).TrimStart("\", "/").Replace("\", "/")
-} | Where-Object { $_ -notin $excluded })
 
 $blockedExtensions = @(
     ".doc", ".docx", ".pdf", ".pt", ".pth", ".ckpt", ".safetensors",
