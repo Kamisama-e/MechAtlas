@@ -56,7 +56,7 @@ from mechatlas import MechAtlas, ResponseAtlas, default_config
 
 data = np.load("series.npy")              # shape: [time, variables]
 atlas = ResponseAtlas.load(Path("atlas.npz"))
-model = MechAtlas(default_config(max_lag=2), atlas)
+model = MechAtlas(default_config(max_lag=3), atlas)
 result = model.discover(data)
 
 print(sorted(result.bh_predicted_edges))
